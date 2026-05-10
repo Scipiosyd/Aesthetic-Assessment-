@@ -3,232 +3,271 @@
 
 ---
 
-## What this pipeline does
+## Overview
 
-Extracts 9 visual features from infographic images and trains a regression model
-to predict aesthetic appeal (1–9 Likert scale). The pipeline replicates the
-methodology from the CHI 2015 paper using Python and scikit-learn.
+Extracts 9 visual features from infographic images and uses Ridge regression to predict aesthetic appeal on a 1–9 Likert scale. The pipeline replicates the methodology from the CHI 2015 paper using Python and scikit-learn, extended with controlled feature-group experiments and external dataset testing.
 
 ---
 
-## Project structure
+## Quick Start
+
+```bash
+pip install -r Requirements.txt
+python run_all.py
+```
+
+`run_all.py` is the single entry point for the full pipeline. It walks through four interactive steps — training models, optionally adding new images, running the comparison, and optionally testing an extra model — with yes/no prompts at each optional step.
+
+---
+
+## Pipeline Overview
 
 ```
-Python Pipeline/
-├── config.py               # Shared constants and default file paths
-├── feature_extractor.py    # CV feature extraction (all 9 features)
-├── train_model.py          # Train and compare models on data.csv
-├── predict.py              # Predict appeal for a single image
-├── batch_analyse.py        # Batch extract + compare + retrain on a folder
-├── visual_report.py        # Generate an annotated visual report for one image
-├── batch_compare.py        # Side-by-side paper vs. extracted reports for a folder
-├── pipeline_diagram.py     # Generate a flowchart of the full pipeline
-├── data.csv                # Ground-truth dataset (326 infographics, paper features + ratings)
-├── training_images/        # Infographic image files (named by Stimulus ID)
-├── model.pkl               # Model trained on paper's pre-computed features
-└── model_from_images.pkl   # Model trained on freshly extracted features
+training_images/ + data.csv
+         │
+         ▼
+ [Feature Extraction]          feature_extractor.py
+  9 visual features per image
+  (colour, layout, complexity)
+         │
+         ├──────────────────────────────────────────────┐
+         ▼                                              ▼
+ [Model A — Batch-Compare]                  [Models B/C/D — Experiments]
+  train_model.py / batch_analyse.py          train_experiments.py
+  Ridge(α=10) on extracted features          Ridge(α=1) on data.csv features
+  → model_from_images.pkl                    → ridge_image.pkl
+                                             → ridge_infographic.pkl
+                                             → ridge_combined.pkl
+         │                                              │
+         └──────────────────┬───────────────────────────┘
+                            ▼
+              [External Image Testing]
+               external_infographics/
+               model_comparison.py
+               Scores all external images with both models,
+               prints category summaries, top/bottom 5,
+               saves visual comparison report PNG
+                            │
+                            ▼
+                  outputs/model_comparison/
+                  model_comparison.csv
+                  model_comparison_visual_report.png
 ```
 
 ---
 
-## Quick start
+## Project Structure
 
-All scripts auto-detect `data.csv`, `training_images/`, `model.pkl`, and
-`model_from_images.pkl` from the project folder — no file picking needed.
+```
+Aesthetic-Assessment-/
+│
+├── run_all.py                  ← START HERE — runs the full pipeline interactively
+│
+├── Core scripts
+│   ├── config.py               # Shared constants and default file paths
+│   ├── feature_extractor.py    # CV feature extraction (all 9 features)
+│   ├── train_model.py          # Trains & compares models on data.csv → model.pkl
+│   ├── batch_analyse.py        # Batch extract + retrain on training_images/ → model_from_images.pkl
+│   ├── train_experiments.py    # Trains 3 Ridge models on feature subgroups → models/
+│   ├── predict.py              # Predict appeal for a single image (CLI)
+│   ├── visual_report.py        # Annotated visual report for one image
+│   ├── batch_compare.py        # Side-by-side paper vs. extracted reports for a folder
+│   ├── external_test.py        # Scores external_infographics/ with ridge_combined.pkl
+│   └── model_comparison.py     # Compares both models on external_infographics/ + visual report
+│
+├── Data
+│   ├── data.csv                # 326 infographics: paper features + mean appeal ratings
+│   ├── training_images/        # 330 infographic images (named by Stimulus ID)
+│   └── external_infographics/  # Curated external test set (24 images, 6 categories)
+│       ├── award_winning/
+│       ├── cluttered/
+│       ├── experimental/
+│       ├── minimalist/
+│       ├── misleading/
+│       ├── text_heavy/
+│       └── metadata/external_infographics_metadata.csv
+│
+├── Models
+│   ├── model.pkl               # Trained on paper's data.csv features
+│   ├── model_from_images.pkl   # Trained on freshly extracted features (use for new images)
+│   └── models/
+│       ├── ridge_image.pkl     # Trained on image-aesthetic features only
+│       ├── ridge_infographic.pkl # Trained on infographic-structural features only
+│       └── ridge_combined.pkl  # Trained on all 9 features (used in model_comparison)
+│
+└── Outputs
+    ├── comparisons/            # Per-image paper vs. extracted PNGs (batch_compare.py)
+    ├── outputs/external_testing/   # external_test.py results
+    ├── outputs/model_comparison/   # model_comparison.py results + visual report
+    └── outputs/feature_analysis/  # Feature coefficient CSVs
+```
 
-### Predict appeal for a new infographic
+---
+
+## Pipeline Steps in Detail
+
+### Step 1 — Feature Extraction (`feature_extractor.py`)
+
+Extracts 9 visual features from each image using computer vision techniques reverse-engineered from the original Java VizWeb implementation:
+
+| Feature | Description | Technique |
+|---|---|---|
+| `ImageArea` | Number of distinct graphic/image regions | XY-Cut segmentation |
+| `TextGroup` | Number of horizontal text clusters | XY-Cut segmentation |
+| `NonTextArea` | Proportional pixel area of non-text content | Connected components |
+| `TextArea` | Proportional pixel area of text content | Connected components |
+| `QuadTree` | Information density (log-scaled quadrant splits) | Quadtree decomposition |
+| `Saturation` | Mean HSV saturation across all pixels | Colour model |
+| `Colorfulness1` | Hasler & Suesstrunk (2003) — RGB opponent channels | Colour model |
+| `Colorfulness2` | HSV chroma/hue metric | Colour model |
+| `Complexity` | Total XY-cut leaf count | XY-Cut decomposition |
+
+Scale-sensitive features (`NonTextArea`, `TextArea`, `QuadTree`) are normalised via `normalize_features()` to ensure consistency between the paper's pre-computed values and freshly extracted ones.
+
+---
+
+### Step 2 — Model Training
+
+Two separate training paths produce the models used in the comparison:
+
+#### Path A — Batch-Compare Model (`batch_analyse.py`)
+
+Extracts features from all images in `training_images/`, matches them to ground-truth scores in `data.csv` by Stimulus ID, and trains:
+
+```
+Ridge(alpha=10) + StandardScaler  →  model_from_images.pkl
+```
+
+This model is calibrated to the extractor's output scale and is used for predicting appeal on new images.
+
+#### Path B — Experiment Models (`train_experiments.py`)
+
+Loads features directly from `data.csv` and trains three separate Ridge models to compare which feature group is most predictive:
+
+| Model file | Feature group | Features used |
+|---|---|---|
+| `ridge_image.pkl` | Image aesthetics only | QuadTree, Saturation, Colorfulness1, Colorfulness2 |
+| `ridge_infographic.pkl` | Infographic structure only | ImageArea, TextGroup, NonTextArea, TextArea, Complexity |
+| `ridge_combined.pkl` | All features | All 9 features combined |
+
+All three use `Ridge(alpha=1) + StandardScaler` and a fixed 80/20 train/test split.
+
+---
+
+### Step 3 — External Image Testing (`external_test.py` / `model_comparison.py`)
+
+The 24 external infographics in `external_infographics/` are scored by the trained models. They span 6 curated categories designed to test different aesthetic properties:
+
+| Category | Description |
+|---|---|
+| `award_winning` | Recognised, high-quality designs |
+| `minimalist` | Clean layouts with minimal elements |
+| `cluttered` | Dense, visually busy designs |
+| `text_heavy` | Dominated by text content |
+| `misleading` | Confusing or deceptive visual encodings |
+| `experimental` | Unconventional or artistic styles |
+
+`external_test.py` scores images using `ridge_combined.pkl` only.
+
+`model_comparison.py` scores using **both** `model_from_images.pkl` and `ridge_combined.pkl` and produces a multi-panel visual report comparing the two.
+
+---
+
+### Step 4 — Visual Comparison Report (`model_comparison.py`)
+
+Saves `outputs/model_comparison/model_comparison_visual_report.png` containing:
+
+- **Panel A** — Per-image grouped bar chart, both model scores side by side, grouped by category
+- **Panel B** — Category mean scores (horizontal grouped bars)
+- **Panel C** — Score distribution violin plots with mean and standard deviation
+- **Panel D** — Per-image score delta (Experiment Ridge minus Batch-Compare)
+
+Also prints to console: overall stats table, category summaries, and top/bottom 5 infographics for each model.
+
+---
+
+## Running Individual Scripts
+
+### Predict appeal for a single new image
 
 ```bash
 python visual_report.py
 ```
 
-A file picker asks for one image. The report is saved as
-`<image_name>_report.png` next to the image. Uses `model_from_images.pkl`
-automatically (calibrated to the extractor's output scale).
-
-### Run the full batch analysis
-
-```bash
-python batch_analyse.py
-```
-
-Processes all images in `training_images/`, compares extracted vs. paper
-features, evaluates a train/test split, and saves `results.csv`.
-
-### Generate side-by-side comparison reports
-
-```bash
-python batch_compare.py
-```
-
-For every matched image, produces a PNG showing the paper's features (left)
-alongside freshly extracted features (right), including annotated image,
-feature chart, and score gauge. Saves to `comparisons/`.
-
-### Predict a single image from the command line
+Opens a file picker. Saves an annotated report PNG (image regions, feature chart, score gauge) next to the selected image. Uses `model_from_images.pkl` by default.
 
 ```bash
 python predict.py --image path/to/image.png
 ```
 
-### Regenerate the pipeline diagram
+Prints the predicted score to the console.
+
+### Re-run only the external comparison
 
 ```bash
-python pipeline_diagram.py
+python model_comparison.py
 ```
 
-Saves `pipeline.png` showing the full data flow, CV techniques, and ML models.
+Skips training (models already exist), scores all images in `external_infographics/`, and regenerates the visual report.
 
----
-
-## All scripts accept CLI overrides
-
-Defaults can be overridden with flags on any script:
+### Re-run only the experiment training
 
 ```bash
-python batch_analyse.py --images ./other_folder --csv other.csv --output out.csv
-python batch_compare.py --images ./other_folder --output ./my_comparisons
-python visual_report.py --image x.png --model model.pkl   # use paper model instead
-python predict.py --image x.png --model model_from_images.pkl
+python train_experiments.py
 ```
 
----
+Retrains `ridge_image.pkl`, `ridge_infographic.pkl`, and `ridge_combined.pkl` from `data.csv`.
 
-## Features extracted per image
+### Generate side-by-side paper vs. extracted reports for training images
 
-| Feature | Description | Method |
-|---|---|---|
-| `ImageArea` | Number of distinct graphic/image regions | XY-Cut segmentation |
-| `TextGroup` | Number of horizontal text clusters | XY-Cut segmentation |
-| `NonTextArea` | Total pixel area of non-text content | Connected components |
-| `TextArea` | Total pixel area of text content | Connected components |
-| `QuadTree` | Information density (recursive quadrant splits) | Quadtree decomposition |
-| `Saturation` | Mean HSV saturation across all pixels | Colour model |
-| `Colorfulness1` | Yendrikhovskij et al. (1998) — CIELab chroma | Colour model |
-| `Colorfulness2` | Hasler & Suesstrunk (2003) — RGB opponent channels | Colour model |
-| `Complexity` | Composite score from space-based leaf count | XY-Cut decomposition |
+```bash
+python batch_compare.py
+```
+
+For every matched image in `training_images/`, produces a PNG showing paper features (left) alongside freshly extracted features (right). Saves to `comparisons/`.
 
 ---
 
-## Models
+## Models Summary
 
-`train_model.py` compares three models via 5-fold cross-validation and saves
-the best one to `model.pkl`:
-
-| Model | Notes |
-|---|---|
-| Ridge Regression (α=1) | L2 regularised linear model |
-| Ridge Regression (α=10) | Stronger regularisation — typically wins on this dataset |
-| Gradient Boosting | 200 trees, max depth 3, learning rate 0.05 |
-
-### Two saved models
-
-| File | Trained on | Use for |
-|---|---|---|
-| `model.pkl` | Paper's pre-computed features from `data.csv` | Replicating paper results; comparing against ground truth |
-| `model_from_images.pkl` | Features freshly extracted by `feature_extractor.py` | Predicting appeal for new images (calibrated to extractor scale) |
-
-Use `model_from_images.pkl` when scoring new infographics — it is calibrated
-to the same feature scale that `feature_extractor.py` produces.
-Use `model.pkl` when comparing against the paper's reported numbers.
+| File | Trained on | Training script | Use for |
+|---|---|---|---|
+| `model.pkl` | Paper's `data.csv` features | `train_model.py` | Replicating paper results |
+| `model_from_images.pkl` | Extracted features from `training_images/` | `batch_analyse.py` | Predicting appeal for new images |
+| `models/ridge_image.pkl` | Image-aesthetic features from `data.csv` | `train_experiments.py` | Ablation — colour/complexity only |
+| `models/ridge_infographic.pkl` | Structural features from `data.csv` | `train_experiments.py` | Ablation — layout/area only |
+| `models/ridge_combined.pkl` | All 9 features from `data.csv` | `train_experiments.py` | External testing comparison |
 
 ---
 
-## Understanding the R² score
+## Understanding the R² Score
 
-The pipeline achieves **CV R² ≈ 0.02** on features alone.
-The paper reports **R² = 0.34** — the gap has three causes:
+The pipeline achieves **CV R² ≈ 0.02–0.10** on features alone. The original paper reports **R² = 0.34**. The gap has three causes:
 
-1. **Demographic interactions** — the paper uses Gender, Age, and
-   EducationLevel as fixed effects interacting with colorfulness and
-   complexity. `data.csv` contains per-infographic means, not individual
-   ratings with demographics, so these terms cannot be reproduced.
+1. **Demographic interactions** — the paper uses Gender, Age, and Education as fixed effects interacting with colorfulness and complexity. `data.csv` contains per-infographic means, not individual ratings with demographics, so these terms cannot be reproduced.
 
-2. **Random effects** — ParticipantID and InfographicID are modelled as
-   random effects using `lme4` in R. Standard sklearn regression cannot
-   partition variance this way.
+2. **Random effects** — ParticipantID and InfographicID are modelled as random effects using `lme4` in R. Standard sklearn regression cannot partition variance this way.
 
-3. **Individual-level data** — the paper analyses ~83,000 individual ratings.
-   Averaging to 326 per-infographic means removes most of the variance the
-   model was designed to explain.
+3. **Individual-level data** — the paper analyses ~83,000 individual ratings. Averaging to 326 per-infographic means removes most of the variance the model was designed to explain.
 
-The features are still directionally correct. Key findings from model coefficients:
+The features remain directionally correct. Key findings from model coefficients:
 
 | Feature | Effect on appeal |
 |---|---|
-| NonTextArea ↑ | Higher appeal — more visual space, less text-heavy |
-| Complexity ↑ | Lower appeal — matches paper finding |
-| TextArea ↑ | Lower appeal — text-heavy designs score lower |
-| Colorfulness1 ↑ | Higher appeal — more chromatic variation |
+| `NonTextArea` ↑ | Higher appeal — more visual space |
+| `Colorfulness1` ↑ | Higher appeal — more chromatic variation |
+| `TextArea` ↑ | Lower appeal — text-heavy designs score lower |
+| `Complexity` ↑ | Lower appeal — matches paper finding |
 
 ---
 
-## Extending the pipeline
-
-### Adding CLIP embeddings as additional features
-
-```python
-import clip, torch
-
-model_clip, preprocess = clip.load("ViT-L/14")
-
-probes = ["colorful infographic", "complex cluttered infographic",
-          "simple clean infographic", "visually appealing design"]
-
-def clip_features(image_path):
-    img = preprocess(Image.open(image_path)).unsqueeze(0)
-    text = clip.tokenize(probes)
-    with torch.no_grad():
-        img_feat = model_clip.encode_image(img)
-        txt_feat = model_clip.encode_text(text)
-    return (img_feat @ txt_feat.T).squeeze().numpy()
-```
-
-Concatenate CLIP features with the 9 paper features before training.
-
-### Using a mixed-effects model in Python
-
-```python
-import statsmodels.formula.api as smf
-
-# Requires individual-level data (one row per rating, not per infographic)
-model = smf.mixedlm(
-    "appeal ~ colorfulness2 * gender + complexity * age_group + education",
-    df,
-    groups=df["participant_id"],
-    re_formula="~infographic_id"
-)
-result = model.fit()
-print(result.summary())
-```
-
-### Adjusting predictions for a known audience
-
-```python
-def adjust_for_demographics(base_score, colorfulness2, complexity,
-                             audience_age="young", audience_gender="mixed",
-                             education="college"):
-    adjustment = 0.0
-    if audience_age == "older":       # 45+: prefer lower complexity
-        adjustment -= complexity * 0.05
-    if audience_gender == "female":   # prefer more colourful, less complex
-        adjustment += colorfulness2 * 0.01
-        adjustment -= complexity * 0.02
-    if education == "phd":            # sensitive to excessive colourfulness
-        adjustment -= colorfulness2 * 0.015
-    return float(np.clip(base_score + adjustment, 1.0, 9.0))
-```
-
----
-
-## Key findings from the paper
+## Key Findings from the Paper
 
 | Finding | Design implication |
 |---|---|
 | Colorfulness > complexity for appeal | Prioritise colour over simplification |
 | Higher colorfulness → higher appeal | Use saturated, varied colours |
 | Females prefer more colourful, less complex | Adjust palette if targeting female audiences |
-| Males largely unaffected by complexity | Text-heavy designs are lower risk for male audiences |
 | Older viewers prefer lower complexity | Simplify for 45+ audiences |
 | Higher education → dislike excessive colour/complexity | More restrained palette for academic audiences |
 | Aim for low-to-medium complexity | Limit distinct text and image regions |
