@@ -1,21 +1,22 @@
 """
 model_comparison.py
 -------------------
-Tests the external infographic images (external_infographics/) with two models:
+Single entry-point that trains both models (if not already present) and then
+tests the external infographic images (external_infographics/) with each:
 
   "Batch-Compare Model"         — model_from_images.pkl
-                                  Same model used in batch_compare.py.
-                                  Trained on features extracted from training
-                                  images (normalize_features applied).
+                                  Trained on features extracted from
+                                  training_images/ with normalize_features.
+                                  Ridge(alpha=10) + StandardScaler.
 
   "Experiment Ridge (Combined)" — models/ridge_combined.pkl
-                                  Trained in train_experiments.py on data.csv
-                                  ALL_FEATURES via Ridge + StandardScaler.
-                                  Used in external_test.py.
+                                  Trained on data.csv ALL_FEATURES.
+                                  Ridge(alpha=1)  + StandardScaler.
 
-Features are extracted once per image and fed into both models (with the
-appropriate pre-processing each model expects). A multi-panel visual
-comparison report is saved at the end.
+Each model is trained only if its .pkl file is missing.  Features are extracted
+once per external image and fed into both models (with the appropriate
+pre-processing each model expects).  A multi-panel visual comparison report is
+saved at the end.
 
 Usage:
     python model_comparison.py
@@ -35,7 +36,13 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from matplotlib.gridspec import GridSpec
 
-from config import FEATURE_COLS, MODEL_FROM_IMAGES_PKL
+from sklearn.linear_model import Ridge
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import r2_score, mean_absolute_error
+
+from config import FEATURE_COLS, TARGET_COL, MODEL_FROM_IMAGES_PKL, DATA_CSV, IMAGES_FOLDER
 from feature_extractor import extract_features, normalize_features
 
 
@@ -98,6 +105,111 @@ def predict_score(bundle: dict, feat_dict: dict, feature_cols: list) -> float:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Model training (run automatically when .pkl files are missing)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def train_batch_compare_model() -> dict:
+    """
+    Trains model_from_images.pkl from training_images/ + data.csv.
+    Mirrors the logic in batch_analyse.py.
+    """
+    from batch_analyse import load_csv, find_images as find_training_images
+
+    print(f"\n  Training {SHORT_BATCH}...")
+    print(f"    CSV    : {DATA_CSV}")
+    print(f"    Images : {IMAGES_FOLDER}")
+
+    if not os.path.isdir(IMAGES_FOLDER):
+        raise FileNotFoundError(
+            f"training_images/ not found at {IMAGES_FOLDER}. "
+            "This folder is required to train the Batch-Compare Model."
+        )
+
+    df_csv     = load_csv(DATA_CSV)
+    image_map  = find_training_images(IMAGES_FOLDER)
+    common_ids = sorted(set(image_map.keys()) & set(df_csv.index))
+
+    if not common_ids:
+        raise RuntimeError(
+            f"No training images matched data.csv. "
+            f"Check that filenames in {IMAGES_FOLDER} contain the Stimulus ID."
+        )
+
+    print(f"    Extracting features from {len(common_ids)} matched images...")
+    records = []
+    for sid in common_ids:
+        try:
+            feats = normalize_features(extract_features(image_map[sid]))
+            feats[TARGET_COL] = float(df_csv.loc[sid, TARGET_COL])
+            records.append(feats)
+        except Exception as e:
+            print(f"    Warning: skipped ID {sid}: {e}")
+
+    df_e = pd.DataFrame(records)
+    X    = df_e[FEATURE_COLS].values
+    y    = df_e[TARGET_COL].values
+
+    # 80/20 split for R² reporting (mirrors batch_analyse.py)
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=42)
+    pipe_eval = Pipeline([("scaler", StandardScaler()), ("model", Ridge(alpha=10.0))])
+    pipe_eval.fit(X_tr, y_tr)
+    test_r2  = float(r2_score(y_te, pipe_eval.predict(X_te)))
+    test_mae = float(mean_absolute_error(y_te, pipe_eval.predict(X_te)))
+
+    # Retrain on full data for the saved model
+    pipe_full = Pipeline([("scaler", StandardScaler()), ("model", Ridge(alpha=10.0))])
+    pipe_full.fit(X, y)
+
+    bundle = {
+        "pipeline":     pipe_full,
+        "feature_cols": FEATURE_COLS,
+        "test_r2":      test_r2,
+        "test_mae":     test_mae,
+    }
+    with open(BATCH_MODEL_PATH, "wb") as f:
+        pickle.dump(bundle, f)
+
+    print(f"    Saved → {BATCH_MODEL_PATH}  (test R²={test_r2:.3f}  MAE={test_mae:.3f})")
+    return bundle
+
+
+def train_experiment_model() -> dict:
+    """
+    Trains models/ridge_combined.pkl from data.csv.
+    Delegates to train_experiments.run_experiment() — same as running that script.
+    """
+    from train_experiments import load_data, run_experiment
+    from config import ALL_FEATURES
+
+    print(f"\n  Training {SHORT_EXPERIMENT}...")
+    print(f"    CSV : {DATA_CSV}")
+
+    df = load_data(DATA_CSV)
+    run_experiment(df, ALL_FEATURES, "ALL_FEATURES", "ridge_combined.pkl")
+    return load_model(EXPERIMENT_MODEL_PATH)
+
+
+def ensure_models() -> None:
+    """Train any model whose .pkl file is missing, then return."""
+    need_batch = not os.path.exists(BATCH_MODEL_PATH)
+    need_exp   = not os.path.exists(EXPERIMENT_MODEL_PATH)
+
+    if need_batch or need_exp:
+        print("\n" + "─" * 60)
+        print("One or more model files are missing — training now:")
+        if need_batch:
+            print(f"  · {SHORT_BATCH}  ({BATCH_MODEL_PATH})")
+        if need_exp:
+            print(f"  · {SHORT_EXPERIMENT}  ({EXPERIMENT_MODEL_PATH})")
+        print("─" * 60)
+
+    if need_batch:
+        train_batch_compare_model()
+    if need_exp:
+        train_experiment_model()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Visual report
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -129,7 +241,7 @@ def generate_report(df: pd.DataFrame, output_path: str,
                    left=0.05, right=0.97, top=0.94, bottom=0.06)
 
     # ── Title ─────────────────────────────────────────────────────────────────
-    batch_r2_str = f"  CV R²={batch_r2:.3f}" if batch_r2 is not None else ""
+    batch_r2_str = f"  R²={batch_r2:.3f}" if batch_r2 is not None else ""
     exp_r2_str   = f"  R²={exp_r2:.3f}"      if exp_r2   is not None else ""
     fig.text(0.5, 0.975,
              "External Infographic Aesthetic Assessment — Model Comparison",
@@ -287,11 +399,14 @@ def main():
 
     print()
     print("=" * 60)
-    print("Model1.py — External Image Comparison")
+    print("model_comparison.py — External Image Comparison")
     print(f"  {SHORT_BATCH}")
     print(f"    vs")
     print(f"  {SHORT_EXPERIMENT}")
     print("=" * 60)
+
+    # ── Train missing models ───────────────────────────────────────────────────
+    ensure_models()
 
     # ── Load models ────────────────────────────────────────────────────────────
     print("\nLoading models...")
@@ -304,13 +419,14 @@ def main():
     # experiment model uses its own feature_cols ordering (raw features)
     exp_feat_cols   = exp_bundle["feature_cols"]
 
-    batch_r2 = batch_bundle.get("cv_r2")
+    # bundle may store R² under either key depending on which script trained it
+    batch_r2 = batch_bundle.get("cv_r2") or batch_bundle.get("test_r2")
     exp_r2   = exp_bundle.get("r2")
 
     print(f"  {SHORT_BATCH}")
     print(f"    features : {batch_feat_cols}")
     if batch_r2 is not None:
-        print(f"    CV R²    : {batch_r2:.3f}")
+        print(f"    R²       : {batch_r2:.3f}")
 
     print(f"  {SHORT_EXPERIMENT}")
     print(f"    features : {exp_feat_cols}")
